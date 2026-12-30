@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.1.0] - 2026-12-31
+
+### Added
+
+- `InsertManyCount` and `InsertManyCountTx` return the number of new jobs
+  in an atomic batch. Duplicates contribute zero.
+
+### Changed
+
+- Replace a job-per-statement loop with bounded, ordered batch inserts.
+  Preserve the existing reservation keys, duplicate snapshots and caller
+  savepoints. Single statements through the pool use autocommit.
+- Migration 003 removes the queue foreign key, rebuilds the kind and queue
+  indexes with ascending IDs and adds the `insert_batch` function.
+  It takes `ACCESS EXCLUSIVE` locks on `jobs` and `queues`. See the
+  [upgrade instructions](DOC.md#installation-and-storage).
+- Migration 004 marks claims awaiting dispatch and adds the `undispatched`
+  outcome. It takes `ACCESS EXCLUSIVE` locks on `jobs` and `attempts`.
+- Migration 005 adds `register_queues` and updates `insert_batch` to use
+  the same registration rules as single and count-only inserts.
+- Use equality and array predicates for filtered job pages.
+
+### Fixed
+
+- Charge claim and renewal delays against the lease. Confirm ownership
+  before calling `Work` and emit `EventStarted` only at dispatch. Return
+  unused attempts on hand-back or rescue before dispatch authorization.
+- Skip queue names visible in the caller's snapshot. Isolate concurrent
+  registration conflicts at `REPEATABLE READ` and `SERIALIZABLE` so a
+  heartbeat or a newly registered name cannot abort a job insert.
+- Release a timed-out periodic builder's lease even when a renewal reaches
+  the deadline before the context timer fires.
+
 ## [1.0.0] - 2026-12-30
 
 ### Added

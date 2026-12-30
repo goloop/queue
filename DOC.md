@@ -20,6 +20,7 @@ and `time`.
 - [Notifications](#notifications)
 - [Using with pgc](#using-with-pgc)
 - [Inspection and events](#inspection-and-events)
+- [Operating the queue](#operating-the-queue)
 - [Shutdown](#shutdown)
 - [Testing](#testing)
 
@@ -39,6 +40,33 @@ requires investigation. Checksums cover migration files, so also control
 who can alter installed objects. Run migration with the appropriate DDL
 privileges. Normal use needs access to the schema, tables and identity
 sequence. `Start` never applies DDL.
+
+**Upgrading from v1.0.0.** Drain old workers and schedulers, run the new
+`Migrate` during a maintenance window, then start the new clients. Old
+clients can still process jobs, but their rescue logic charges every
+expired claim. Their migrator rejects unknown versions.
+
+- Migration 003 takes `ACCESS EXCLUSIVE` locks on `jobs` and `queues`.
+  It rebuilds both kind/state and queue/state indexes with ascending IDs.
+  PostgreSQL can scan them backwards for descending pages. It also removes
+  the foreign key from `jobs.queue` to `queues.name` and adds `insert_batch`.
+  Producers register names so `Queues` includes producer-only queues.
+  Direct SQL writers must maintain this relationship.
+- Migration 004 adds `jobs.pending_generation` and validates the expanded
+  outcome constraint on `attempts`. It takes `ACCESS EXCLUSIVE` locks on
+  both tables. These locks block reads and writes until migration commits.
+  Existing running claims have no marker and keep their prior accounting.
+- Migration 005 adds `register_queues` and updates `insert_batch`. Both
+  PL/pgSQL functions use the caller's privileges. If function access is
+  restricted, grant producers `EXECUTE` on both and workers `EXECUTE` on
+  `register_queues`. Registration also needs `SELECT` and `INSERT` on `queues`.
+
+Check producer grants before the upgrade. Batch inserts and even a single
+job with a reservation or an explicit schedule call `nextval` directly.
+They need `USAGE` on the job ID sequence (`jobs_id_seq` by default).
+A role that relied on implicit ID generation in v1.0.0 may lack that
+grant. To return existing jobs with their error history, producers also
+need `SELECT` on `attempts`.
 
 | Relation | Contents |
 | --- | --- |
@@ -118,19 +146,55 @@ positive SQL integer. Use an explicit budget for expensive operations.
 
 ## Insertion and transactions
 
-`Insert` and `InsertMany` own a short transaction. `InsertTx` and
-`InsertManyTx` use only the supplied transaction. They leave its final
-commit or rollback to the caller. Every batch validates before writes,
-keeps input order and either inserts the entire batch or fails. The caller's
-transaction uses a savepoint so ordinary SQL errors can roll back just this
-operation. Roll back the outer transaction if recovery itself fails.
-Never share a transaction concurrently between queue and application calls.
+| Through the pool | In a caller's transaction | Result on success |
+| --- | --- | --- |
+| `Insert` | `InsertTx` | One `*InsertResult` |
+| `InsertMany` | `InsertManyTx` | One `InsertResult` per input in the original order |
+| `InsertManyCount` | `InsertManyCountTx` | Number of new rows as `int64` |
 
-A successful call returns an `InsertResult` per input, including duplicates.
-An empty batch does no work. IDs may have gaps after rollback or an index
-conflict. A failed connection during commit can leave the outcome unknown.
-Reconcile using business identifiers before deciding whether to retry. The
-client never replays an uncertain transaction.
+All forms validate the whole batch before writing and insert it atomically.
+An empty batch does no work. The count excludes existing reservations and
+duplicates within the batch. Use it when you can skip job snapshots and
+per-job `EventInserted` events. A changed batch still wakes workers with
+one notification when enabled. A failed count operation returns zero
+and an error.
+
+The client groups at most 2,048 jobs and 2 MiB of encoded parameter values
+per insert. A larger individual job travels alone. A single group through
+the pool uses autocommit. Larger batches share one transaction and one
+database timestamp. IDs are assigned in input order before ordering writes
+by reservation key across the batch. Gaps are possible after a rollback
+or a conflict.
+
+Keep the PostgreSQL default `array_nulls=on` on producer connections.
+Batch parameters use SQL nulls for absent times and keys. A literal tag
+such as `"NULL"` remains text. The client reconstructs some fields of
+new jobs from the input, so custom triggers that rewrite job fields
+can make the returned snapshot differ from a later `Get`.
+
+All `Tx` methods use only the supplied transaction. The caller owns the
+commit or rollback. Results, including counts, are provisional until commit.
+A savepoint covers the entire batch, so an ordinary SQL error rolls back
+all its groups and leaves the transaction usable. Roll back the outer
+transaction if recovery itself fails. Never share a transaction concurrently
+between queue and application calls.
+
+Registration skips names already visible to the transaction. A worker
+heartbeat on a visible queue therefore requires no producer write. Under
+`REPEATABLE READ` and `SERIALIZABLE` a concurrent registration can be too
+new for the snapshot. In that case PostgreSQL rolls back just the failed
+name registration in a subtransaction. Other names and jobs can commit.
+A later producer or a worker's `Start` can register a missing name.
+
+The client orders names and reservation keys across the whole batch before
+writing its groups. Separate calls and application locks can still conflict.
+For SQLSTATE `40001` (serialization failure) or `40P01` (deadlock), retry
+the entire business transaction with a fresh snapshot. Limit retries and
+use backoff with jitter.
+
+If a connection fails during commit, the outcome can be unknown. Reconcile
+using business identifiers before retrying. The client never replays an
+uncertain transaction.
 
 ## Uniqueness
 
@@ -150,9 +214,24 @@ func EnqueueOnce(ctx context.Context, c *queue.Client, id int64) (*queue.InsertR
 A nil `Unique` disables deduplication. `&queue.UniqueOptions{}` reserves
 the kind alone. On conflict the result contains the existing row, including
 its ID and current state, with `Duplicate == true`. The index decides the
-winner. The client reads the winner in a subsequent statement and retries
-the index operation up to five attempts if a concurrent change releases the
-key. A caller using stricter isolation may receive a serialization error.
+winner. Within a batch the first matching input wins. The other positions
+receive the winner's stored fields and attempt errors.
+
+When an insert skips keys, the full-result methods read the winners
+in a subsequent query. Under `READ COMMITTED` that query also sees
+transactions that committed while the insert waited. For autocommit
+and small batches the `insert_batch` function runs the lookup inside
+the same call, so a lookup error rolls back new jobs too. For up to
+64 jobs at `READ COMMITTED` the function can return existing reservations
+directly when one snapshot covers the whole batch and no job has ever
+been claimed. Such a replay does not fire insert triggers on `jobs`.
+
+If a winner disappears, the function aborts with SQLSTATE `Q0001`.
+When the connection exposes that code through `SQLState() string`,
+the client retries after rollback, using the caller's savepoint or a
+new transaction for a pool operation. In that path only vanished keys
+need individual retries, up to five more attempts. Job conflicts under
+stricter isolation can still raise a [serialization failure](#insertion-and-transactions).
 
 - `ByArgs` includes the complete JSON value. Object keys are sorted, array
   order is preserved and decimal numbers are normalized without conversion
@@ -162,7 +241,8 @@ key. A caller using stricter isolation may receive a serialization error.
 - `ByQueue` includes the routing name. `Period` partitions time into fixed
   UTC intervals anchored at the Unix epoch. A positive period must contain
   whole microseconds. The original scheduled time selects the interval,
-  or the database insertion time if no schedule was given.
+  or the database insertion time if no schedule was given. A batch with
+  any such unscheduled period reads the database clock once before hashing.
 - The 32-byte SHA-256 key covers a versioned JSON envelope with kind, queue
   component, selection mode, payload, period and bucket. Retries and snoozes
   keep the original key. Changing the list of holding states leaves the key
@@ -187,8 +267,25 @@ A worker may enqueue other jobs through that client. An ordinary call to
 A client claims at most its free slots, up to 64 per transaction. It checks
 the queue pause flag, filters on registered kinds and orders by priority,
 scheduled time and ID. `FOR UPDATE SKIP LOCKED` skips busy jobs. The claim
-increments both `attempt` and `generation`, installs a lease and opens the
-attempt row before commit. The database releases its locks before `Work` runs.
+increments `generation`, reserves one `attempt`, installs a lease and opens
+the history row. Until dispatch, `pending_generation` holds this generation.
+
+The local lease budget starts before the claim query. Waiting for rows,
+commit or a reply spends that budget. With at most one `Heartbeat` interval
+left the client requests a fenced renewal and checks the time left on
+receipt. After decoding, validation and timeout selection, a short update
+checks ID, owner, generation, running state, cancellation and the live lease
+before clearing the marker. This update must return with more than one
+renewal interval left. At that cutoff the client starts returning the claim
+even if the reply is still in flight. All database locks are released before `Work`.
+`EventStarted` reports dispatch to `Work`. A claim alone emits no start.
+
+If the client cannot confirm dispatch, it returns the claim under the same
+owner and generation, even after expiry. It refunds the attempt and closes
+the history row as `undispatched`. A committed cancellation wins. Otherwise
+the job becomes available again. A decoding, validation or timeout selection
+error is a failure of the job. It spends the attempt and follows the retry
+policy, although `Work` was not called and no start event was emitted.
 
 A stored timeout overrides `WorkerTimeout.Timeout`, which overrides the
 client default. Zero from the worker selects that default. At the execution
@@ -213,7 +310,7 @@ the database lease. A stale result cannot close a newer attempt.
 
 `WorkerRetry.NextRetry` overrides `Config.Retry`. The default delay is a
 random duration between half and all of `min(1 hour, 2^(attempt-1) seconds)`.
-A custom non-positive delay schedules an immediate retry. Panics in a worker
+A custom non-positive delay schedules an immediate retry. Panics in `Work`
 count as failures. Return `queue.Cancel(cause)` for a deliberate stop or
 `queue.Snooze(positiveDelay)` to postpone without charging an attempt.
 Wrapped control errors work through `errors.As`. Attempt errors include
@@ -223,7 +320,7 @@ panic values.
 
 ```sql
 SELECT j.id, j.kind, j.state, j.attempt, j.generation,
-       a.generation AS run, a.attempt AS charged, a.worker_id,
+       a.generation AS run, a.attempt AS reserved, a.worker_id,
        a.started_at, a.finished_at, a.outcome, a.error_message
 FROM "queue".jobs AS j
 LEFT JOIN "queue".attempts AS a ON a.job_id = j.id
@@ -231,9 +328,10 @@ WHERE j.id = $1
 ORDER BY a.generation;
 ```
 
-Outcomes are `completed`, `failed`, `cancelled`, `snoozed`, `expired` or
-`discarded`. An open attempt has no outcome or finish time. After a snooze
-the next attempt can use the same attempt number with a new generation.
+Outcomes are `completed`, `failed`, `cancelled`, `snoozed`, `undispatched`,
+`expired` or `discarded`. An open attempt has no outcome or finish time.
+`snoozed` and `undispatched` both refund the attempt number. The next claim
+can reuse it with a new generation. Only `snoozed` increments `snoozes`.
 `JobRow.Errors` lists recorded errors in generation order.
 
 ## State changes
@@ -244,11 +342,13 @@ the next attempt can use the same attempt number with a new generation.
 | `pending` | Activate | `scheduled` or `available` according to due time |
 | `scheduled`, `retryable` | Due scan | `available` |
 | `available` | Claim | `running` |
+| `running` | Hand-back or rescue before dispatch | `available` or `cancelled` on request, attempt refunded |
+| `running` | Worker preparation error | Same as an ordinary error from `Work` |
 | `running` | Return nil | `completed` |
 | `running` | Return an ordinary error | `retryable` if budget remains, otherwise `discarded` |
 | `running` | Snooze | `scheduled`, same ID and key, attempt refunded |
 | `running` | Worker cancel or persisted operator request | `cancelled` on finish or rescue |
-| `running` | Lease expired without cancellation | `retryable` due now or `discarded` if exhausted |
+| `running` | Lease expired after dispatch authorization without cancellation | `retryable` due now or `discarded` if exhausted |
 | Waiting | Cancel | `cancelled` |
 | Finalized, `scheduled`, `retryable` | Retry | `available` now, cancellation cleared |
 | Any except `running` | Delete | Row, attempts and reservation removed |
@@ -275,10 +375,10 @@ skip locked jobs and commit batches independently. Clients should agree on
 retention. An idle duty checks again at the shorter of the polling and
 heartbeat intervals. A full batch permits immediate follow-up.
 
-Rescue charges the expired attempt. With budget left and no cancellation
-request, the job becomes due immediately. There is no worker result to
-pass to a retry callback. Check for repeated `expired` outcomes in the
-attempt history.
+Rescue refunds an expired claim still marked for dispatch, even if the
+owner never received the commit reply. After authorization it charges the
+attempt. With budget left and no cancellation request, the job becomes due
+immediately. There is no worker result to pass to a retry callback.
 
 Finalization starts the retention clock. When a payload expires during a
 reserved period, cleanup clears arguments, metadata, tags and recorded
@@ -353,19 +453,21 @@ the schema name's SHA-256 digest in hexadecimal. Set `NotifyChannel` to
 use a shared explicit identifier, including on send-only producers.
 Notification-enabled writes call parameterized `pg_notify` in their
 transaction with constant payload `wake`. A changed insertion batch sends
-one signal. PostgreSQL delivers on commit. A full server notification queue
-can prevent commit. No job data travels in the signal.
+one signal. A hand-back or a rescue batch that makes work available also
+wakes consumers. PostgreSQL delivers on commit. A full server notification
+queue can prevent commit. No job data travels in the signal.
 
 ## Using with pgc
 
 [pgc](https://github.com/goloop/pgc) generates typed query methods and
-ships the `pg` driver for `database/sql`. Open one pool with
+provides the `pg` package for `database/sql`. Open one pool with
 `sql.OpenDB(connector)` and pass it to both `db.New` and `queue.NewClient`.
 
 - Pass the `*pg.Connector` as `Config.Notifier`. Its `Listen` method has
   the required signature and reconnects by itself.
 - Inside a transaction use `q.WithTx(tx)` for the application rows and
-  `InsertTx`, `InsertManyTx`, `CancelTx`, `RetryTx` or `DeleteTx` for jobs.
+  `InsertTx`, `InsertManyTx`, `InsertManyCountTx`, `CancelTx`, `RetryTx` or
+  `DeleteTx` for jobs.
   All of them use only the given transaction.
 - Run `pgc migrate` for the application schema and `queue.Migrate` for the
   queue schema. The histories are independent, and the order does not
@@ -422,12 +524,40 @@ to 1,000. Reuse `Next` as an opaque `After` value with the same schema,
 filters and order. Rows may change between pages. Use `ListTx` with a
 suitable isolation level for a consistent snapshot.
 
-`Subscribe(ctx, kinds...)` observes local insertions, claims, worker
+`Subscribe(ctx, kinds...)` observes local insertions, starts, worker
 outcomes, cancellations and rescues. Passing no kinds selects all.
 Subscriptions buffer 64 events. `Dropped` on the next delivered event
 counts missed entries. Cancelling the context or stopping the client
 closes the channel. Caller-owned writes cannot report a local commit
 event. Use SQL for durable or cross-process accounting.
+
+## Operating the queue
+
+Find jobs still `discarded` whose latest generation expired in the last
+day. Replace `queue` with your schema if needed.
+
+```sql
+SELECT j.queue, j.kind, j.id, j.generation, j.attempt, j.max_attempts,
+       a.started_at AS claimed_at, a.finished_at AS marked_expired_at
+FROM queue.jobs AS j
+JOIN queue.attempts AS a
+  ON a.job_id = j.id AND a.generation = j.generation
+WHERE j.state = 'discarded'
+  AND a.outcome = 'expired'
+  AND a.finished_at >= now() - interval '1 day'
+ORDER BY a.finished_at DESC, j.id
+```
+
+`claimed_at` records the claim. `marked_expired_at` records rescue. A
+`discarded` job with outcome `expired` means `Work` ran **zero or one times
+in that generation**. A process can stop between authorization and entry,
+or an external action can succeed while every completion write fails.
+Other generations may have run too. Retry and cleanup can remove a job
+from this report.
+
+Give each business operation a stable idempotency key. Reuse it across
+generations and replacement jobs. Log it with job ID and generation, then
+check the recipient's records before replaying an uncertain result.
 
 ## Shutdown
 

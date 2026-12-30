@@ -102,9 +102,24 @@ func MarkDirty(ctx context.Context, db *sql.DB, c *queue.Client, id int64) error
 }
 ```
 
-A producer that only enqueues can call `queue.NewClient(db, queue.Config{})`
-after the schema is installed. It can use `Insert`, `InsertMany` and their
-transactional forms without calling `Start`.
+A producer can call `queue.NewClient(db, queue.Config{})` after migration
+and enqueue without calling `Start`. Use `InsertMany` for ordered results
+or `InsertManyCount` when you only need the number of new jobs. Duplicates
+contribute zero. Both methods write the batch atomically.
+
+```go
+func EnqueueReports(ctx context.Context, tx *sql.Tx, c *queue.Client, ids []int64) (int64, error) {
+    jobs := make([]queue.InsertParams, len(ids))
+    for i, id := range ids {
+        jobs[i].Args = Rebuild{ReportID: id}
+    }
+    return c.InsertManyCountTx(ctx, tx, jobs)
+}
+```
+
+`InsertTx`, `InsertManyTx` and `InsertManyCountTx` use the caller's
+transaction. The caller decides whether to commit. Before upgrading, read
+the [migration and locking notes](DOC.md#installation-and-storage).
 
 ## Running workers
 
@@ -115,9 +130,11 @@ transactional forms without calling `Start`.
 - Return `nil` on success. An ordinary error triggers retries with jitter.
   `queue.Cancel(err)` stops retries. `queue.Snooze(delay)` postpones the
   same job and refunds the attempt.
-- The client retries failed renewals and final writes within the lease.
-  Make external operations safe to repeat. A process can exit after an
-  external operation succeeds and before it records success in PostgreSQL.
+- The client confirms the lease before dispatch and refunds unused claims.
+  It retries failed renewals and final writes within the lease. Give each
+  external operation a stable idempotency key. A process can exit after
+  the operation succeeds and before it records success in PostgreSQL.
+  See [Operating the queue](DOC.md#operating-the-queue).
 - Polling stays active with or without notifications. A `Notifier` can wake
   consumers as soon as a transaction commits.
 
@@ -127,11 +144,10 @@ administration, recurring schedules, SQL history and the
 
 ## Using with pgc
 
-`queue` runs on any PostgreSQL driver for `database/sql`.
-[pgc](https://github.com/goloop/pgc) fits it well: its `pg` package is such
-a driver, and its generated query methods accept the same `*sql.DB` and
-`*sql.Tx`. Use the two together when a job must commit with the rows it
-belongs to.
+`queue` connects to PostgreSQL through `database/sql`. The `pg` package
+in [pgc](https://github.com/goloop/pgc) implements that interface. Its
+generated query methods accept the same `*sql.DB` and `*sql.Tx`, so a
+job can commit with the application rows it belongs to.
 
 ```go
 import (
@@ -176,9 +192,7 @@ func open(dsn string, workers *queue.Workers) (*sql.DB, *queue.Client, error) {
   `queue.attempts`. Install the queue schema in the development database
   before running `pgc generate`. Change jobs only through the client.
 
-Choose by need: pgc alone for typed queries with no background work,
-`queue` alone on the driver you already have, or both when a request must
-store data and schedule work atomically.
+You can also use `queue` on its own with your existing PostgreSQL pool.
 
 ## Tests
 
