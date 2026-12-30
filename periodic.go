@@ -152,7 +152,14 @@ func (c *Client) buildWithLease(ctx context.Context, j PeriodicJob, epoch int64,
 				err = requireOne(res)
 			}
 			if err != nil {
-				cancel(err)
+				// The connection can observe the deadline before the Go
+				// timer fires. Let the timer supply the timeout cause so
+				// the next owner need not wait out the schedule lease.
+				if time.Now().Before(deadline) {
+					cancel(err)
+				} else {
+					<-build.Done()
+				}
 				break
 			}
 		}
@@ -163,7 +170,7 @@ func (c *Client) buildWithLease(ctx context.Context, j PeriodicJob, epoch int64,
 	}()
 	job, err := c.buildPeriodic(build, j, at)
 	if !time.Now().Before(deadline) {
-		cancel(errBuildTimeout)
+		<-build.Done()
 	}
 	cause := context.Cause(build)
 	cancel(nil)
@@ -191,7 +198,7 @@ func (c *Client) enqueuePeriodic(ctx context.Context, j PeriodicJob, lease sched
 	var delay time.Duration
 	err = transact(ctx, c.db, func(tx *sql.Tx) error {
 		var err error
-		results, err = c.insertBatch(ctx, tx, []preparedJob{job})
+		results, _, err = c.store(ctx, tx, []preparedJob{job}, false)
 		if err != nil {
 			return err
 		}

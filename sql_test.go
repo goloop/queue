@@ -2,6 +2,7 @@ package queue
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -20,7 +21,11 @@ func TestSchemaValidationAndSQL(t *testing.T) {
 	if got := inSchema(`a"b`, `@schema@.jobs`); got != `"a""b".jobs` {
 		t.Fatal(got)
 	}
-	statements := []string{bootstrap, insertSQL, selectJob, claimSQL, heartbeatSQL, finishSQL, leaseTaskSQL, dueSQL, rescueSQL, cleanupSQL, ownScheduleSQL}
+	statements := []string{
+		bootstrap, immediateSQL, immediateTxSQL, reservedInsert, addedRows, winnerRows, selectJob,
+		claimSQL, authorizeSQL, handBackSQL, heartbeatSQL, finishSQL,
+		leaseTaskSQL, dueSQL, rescueSQL, cleanupSQL, ownScheduleSQL,
+	}
 	files, err := migrations.ReadDir("migrations")
 	if err != nil {
 		t.Fatal(err)
@@ -38,23 +43,58 @@ func TestSchemaValidationAndSQL(t *testing.T) {
 			t.Fatal(sql)
 		}
 	}
-	if !strings.Contains(insertSQL, "ON CONFLICT (kind, unique_key) WHERE "+holdsKey+" DO NOTHING") {
-		t.Fatal("missing index inference")
-	}
 	if !strings.Contains(claimSQL, "FOR UPDATE OF j SKIP LOCKED") || !strings.Contains(claimSQL, "j.priority,j.scheduled_at,j.id") {
 		t.Fatal("invalid claim ordering or locking")
 	}
-	for _, q := range []string{heartbeatSQL, finishSQL} {
-		for _, clause := range []string{"id=$1", "generation=$2", "worker_id=$3", "state='running'", "lease_until>clock_timestamp()"} {
+	for _, q := range []string{authorizeSQL, handBackSQL, heartbeatSQL, finishSQL} {
+		for _, clause := range []string{"id=$1", "generation=$2", "worker_id=$3", "state='running'"} {
 			if !strings.Contains(q, clause) {
 				t.Fatal("missing claim guard", clause)
 			}
+		}
+		if strings.Contains(q, "lease_until>clock_timestamp()") != (q != handBackSQL) {
+			t.Fatal("only hand-back can release an expired claim")
 		}
 	}
 	for _, q := range []string{dueSQL, rescueSQL, cleanupSQL} {
 		if !strings.Contains(q, "FOR UPDATE SKIP LOCKED") || !strings.Contains(q, "LIMIT $") {
 			t.Fatal("unbounded maintenance")
 		}
+	}
+}
+
+func TestBatchSQL(t *testing.T) {
+	script, err := migrations.ReadFile("migrations/005_registration.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(script), fmt.Sprintf("cardinality(kinds) <= %d ", replayLimit)) {
+		t.Fatal("different replay limits")
+	}
+	_, batch, ok := strings.Cut(string(script), "CREATE OR REPLACE FUNCTION @schema@.insert_batch(")
+	if !ok {
+		t.Fatal("missing batch function")
+	}
+	for _, q := range []string{immediateSQL, immediateTxSQL, batchInput, batch} {
+		if !strings.Contains(q, "@schema@.register_queues(") {
+			t.Error("missing common queue registration")
+		}
+	}
+	for _, q := range []string{string(script), addedRows} {
+		for _, clause := range []string{
+			"ON CONFLICT (kind, unique_key) WHERE " + holdsKey + " DO NOTHING",
+			"nextval((SELECT ", `ORDER BY p.kind COLLATE "C",p.token NULLS FIRST,p.ord`,
+		} {
+			if !strings.Contains(q, clause) {
+				t.Errorf("missing batch clause %q", clause)
+			}
+		}
+		if strings.Count(q, "clock_timestamp()") != 1 {
+			t.Error("expected a single database timestamp")
+		}
+	}
+	if strings.Contains(batchInsert, "RETURNING") {
+		t.Error("count-only statement would return job data")
 	}
 }
 
@@ -70,6 +110,13 @@ func TestListSQL(t *testing.T) {
 	o.After = c.pageToken(o, 73)
 	q, args, err = c.listSQL(&o)
 	if err != nil || strings.Contains(q, name) || len(args) != 5 || args[3] != int64(73) || args[4] != 10 || !strings.HasSuffix(q, "j.id > $4 ORDER BY j.id ASC LIMIT $5") {
+		t.Fatal(q, args, err)
+	}
+	if !strings.Contains(q, "j.kind = $1::text AND j.queue = $2::text AND j.state = $3::text") || args[0] != name {
+		t.Fatal(q, args)
+	}
+	multi := ListOptions{Kinds: []string{"a,b", "NULL"}}
+	if q, args, err := c.listSQL(&multi); err != nil || !strings.Contains(q, "j.kind = ANY($1::text[])") || args[0] != `{"a,b","NULL"}` {
 		t.Fatal(q, args, err)
 	}
 	o.Limit = 20

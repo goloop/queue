@@ -44,7 +44,13 @@ type Workers struct {
 // NewWorkers returns an empty worker registry.
 func NewWorkers() *Workers { return &Workers{} }
 
-type handler func(context.Context, *JobRow, time.Duration, context.CancelFunc) execution
+type handler func(context.Context, *JobRow, time.Duration, *workHooks) execution
+
+// Inline execution has neither a database lease nor start events.
+type workHooks struct {
+	start       func(*JobRow) bool
+	stopRenewal context.CancelFunc
+}
 
 type execution struct {
 	err   error
@@ -78,7 +84,7 @@ func Register[T Args](r *Workers, w Worker[T]) error {
 	if r.entries == nil {
 		r.entries = make(map[string]handler)
 	}
-	r.entries[kind] = func(ctx context.Context, row *JobRow, fallback time.Duration, stopRenewal context.CancelFunc) execution {
+	r.entries[kind] = func(ctx context.Context, row *JobRow, fallback time.Duration, hooks *workHooks) execution {
 		j := &Job[T]{JobRow: row}
 		if err := json.Unmarshal(row.EncodedArgs, &j.Args); err != nil {
 			return execution{err: fmt.Errorf("queue: decode %s: %w", kind, err)}
@@ -104,13 +110,18 @@ func Register[T Args](r *Workers, w Worker[T]) error {
 		if timeout == 0 {
 			timeout = fallback
 		}
+		// Decoding, validation and timeout selection can run application
+		// code. Check the lease after all three, immediately before Work.
+		if hooks != nil && !hooks.start(row) {
+			return execution{}
+		}
 		deadline := time.Now().Add(timeout)
 		work, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		// A hard stop may cancel work before its deadline. Even then a
 		// handler ignoring cancellation cannot renew past its time limit.
-		if stopRenewal != nil {
-			timer := time.AfterFunc(time.Until(deadline), stopRenewal)
+		if hooks != nil {
+			timer := time.AfterFunc(time.Until(deadline), hooks.stopRenewal)
 			defer timer.Stop()
 		}
 		err := w.Work(work, j)
@@ -143,7 +154,7 @@ func (c *Client) WorkInline(ctx context.Context, row *JobRow) error {
 	return c.dispatch(ctx, row, nil).err
 }
 
-func (c *Client) dispatch(ctx context.Context, row *JobRow, stopRenewal context.CancelFunc) (result execution) {
+func (c *Client) dispatch(ctx context.Context, row *JobRow, hooks *workHooks) (result execution) {
 	h, ok := c.handlers[row.Kind]
 	if !ok {
 		return execution{err: fmt.Errorf("%w: %s", ErrUnknownKind, row.Kind)}
@@ -156,7 +167,7 @@ func (c *Client) dispatch(ctx context.Context, row *JobRow, stopRenewal context.
 			result = execution{err: c.panicError("worker", v, "job", row.ID, "generation", row.Generation, "kind", row.Kind)}
 		}
 	}()
-	return h(context.WithValue(ctx, clientKey{}, c), row.clone(), c.cfg.JobTimeout, stopRenewal)
+	return h(context.WithValue(ctx, clientKey{}, c), row.clone(), c.cfg.JobTimeout, hooks)
 }
 
 // Keep the stack in the log. Persist only a bounded, plain-text error,

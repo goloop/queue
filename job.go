@@ -67,7 +67,7 @@ type JobRow struct {
 	State State
 	// Priority ranges from 1 (first) to 4 (last).
 	Priority int
-	// Attempt counts charged attempts, including a running attempt.
+	// Attempt includes the current claim. A hand-back or snooze refunds it.
 	Attempt int
 	// MaxAttempts is the total attempt budget.
 	MaxAttempts int
@@ -109,7 +109,7 @@ type JobRow struct {
 
 // AttemptError is an error recorded in the SQL attempt history.
 type AttemptError struct {
-	// Attempt is the charged attempt number at the time of execution.
+	// Attempt is the number reserved at claim time, even if later refunded.
 	Attempt int
 	// At is the instant the attempt ended.
 	At time.Time

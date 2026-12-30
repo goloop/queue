@@ -16,11 +16,13 @@ import (
 
 // SQL text referring to a job uses the alias j throughout. Read the attempt
 // errors in the same snapshot as the row, including for duplicate results.
-const jobColumns = `j.id, j.kind, j.queue, j.state, j.priority, j.attempt, j.max_attempts,
+const rowColumns = `j.id, j.kind, j.queue, j.state, j.priority, j.attempt, j.max_attempts,
     j.generation, j.snoozes, COALESCE(j.timeout_ms, 0), j.created_at, j.scheduled_at,
     j.attempted_at, j.finalized_at, j.cancel_requested_at, COALESCE(j.worker_id, ''),
     j.lease_until, j.heartbeat_at, j.unique_until, j.redacted_at,
-    j.args, j.metadata, array_to_json(j.tags),
+    j.args, j.metadata, array_to_json(j.tags)`
+
+const jobColumns = rowColumns + `,
     COALESCE((SELECT json_agg(json_build_object(
          'Attempt', a.attempt, 'At', a.finished_at, 'Error', a.error_message)
          ORDER BY a.generation)
@@ -201,25 +203,33 @@ func (c *Client) listSQL(o *ListOptions) (string, []any, error) {
 			}
 		}
 	}
-	for _, state := range o.States {
+	states := make([]string, len(o.States))
+	for i, state := range o.States {
 		if !slices.Contains(allStates, state) {
 			return "", nil, ErrInvalidState
 		}
+		states[i] = string(state)
 	}
 	var where []string
 	var args []any
 	for _, f := range []struct {
 		name   string
-		length int
-		values any
+		values []string
 	}{
-		{"kind", len(o.Kinds), o.Kinds}, {"queue", len(o.Queues), o.Queues}, {"state", len(o.States), o.States},
+		{"kind", o.Kinds}, {"queue", o.Queues}, {"state", states},
 	} {
-		if f.length == 0 {
+		if len(f.values) == 0 {
 			continue
 		}
-		args = append(args, jsonText(f.values))
-		where = append(where, fmt.Sprintf("j.%s IN (SELECT jsonb_array_elements_text($%d::jsonb))", f.name, len(args)))
+		// A single value exposes equality on the leading index columns,
+		// allowing an ordered scan to stop as soon as the page is full.
+		if len(f.values) == 1 {
+			args = append(args, f.values[0])
+			where = append(where, fmt.Sprintf("j.%s = $%d::text", f.name, len(args)))
+		} else {
+			args = append(args, textArray(f.values))
+			where = append(where, fmt.Sprintf("j.%s = ANY($%d::text[])", f.name, len(args)))
+		}
 	}
 	if o.After != "" {
 		if len(o.After) != base64.RawURLEncoding.EncodedLen(24) {

@@ -14,7 +14,7 @@ type EventKind string
 const (
 	// EventInserted reports a new job inserted by this client.
 	EventInserted EventKind = "inserted"
-	// EventStarted reports the start of a claim.
+	// EventStarted reports dispatch to the worker's Work method.
 	EventStarted EventKind = "started"
 	// EventCompleted reports a successful attempt.
 	EventCompleted EventKind = "completed"

@@ -15,7 +15,7 @@ const finishSQL = `UPDATE @schema@.jobs SET state=$4,
     finalized_at=CASE WHEN $4 IN ('completed','discarded','cancelled') THEN clock_timestamp() END,
     snoozes=snoozes+CASE WHEN $4='scheduled' THEN 1 ELSE 0 END,
     attempt=attempt-CASE WHEN $4='scheduled' THEN 1 ELSE 0 END,
-    worker_id=NULL, heartbeat_at=NULL, lease_until=NULL
+    pending_generation=NULL, worker_id=NULL, heartbeat_at=NULL, lease_until=NULL
 WHERE ` + currentClaim + ` AND lease_until>clock_timestamp()`
 
 // A failed statement spends no job attempt. Leave time for another try

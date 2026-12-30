@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 )
 
@@ -31,21 +30,8 @@ func (c *Client) InsertTx(ctx context.Context, tx *sql.Tx, args Args, opts *Inse
 
 // InsertMany commits all jobs atomically and returns results in input order.
 func (c *Client) InsertMany(ctx context.Context, jobs []InsertParams) ([]InsertResult, error) {
-	batch, err := c.prepareBatch(jobs)
-	if err != nil || len(batch) == 0 {
-		return nil, err
-	}
-	var results []InsertResult
-	err = transact(ctx, c.db, func(tx *sql.Tx) error {
-		var err error
-		results, err = c.insertBatch(ctx, tx, batch)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	c.inserted(results)
-	return results, nil
+	rows, _, err := c.enqueue(ctx, nil, jobs, false)
+	return rows, err
 }
 
 // InsertManyTx uses only tx and protects the entire batch with a savepoint.
@@ -54,20 +40,54 @@ func (c *Client) InsertManyTx(ctx context.Context, tx *sql.Tx, jobs []InsertPara
 	if tx == nil {
 		return nil, errNilTx
 	}
+	rows, _, err := c.enqueue(ctx, tx, jobs, false)
+	return rows, err
+}
+
+// InsertManyCount commits a batch and returns the number of new rows.
+// Duplicates contribute zero. No job snapshots or insertion events are produced.
+func (c *Client) InsertManyCount(ctx context.Context, jobs []InsertParams) (int64, error) {
+	_, n, err := c.enqueue(ctx, nil, jobs, true)
+	return n, err
+}
+
+// InsertManyCountTx counts new rows in the caller's transaction. The count
+// is provisional until commit. On failure the operation returns zero.
+func (c *Client) InsertManyCountTx(ctx context.Context, tx *sql.Tx, jobs []InsertParams) (int64, error) {
+	if tx == nil {
+		return 0, errNilTx
+	}
+	_, n, err := c.enqueue(ctx, tx, jobs, true)
+	return n, err
+}
+
+func (c *Client) enqueue(ctx context.Context, tx *sql.Tx, jobs []InsertParams, countOnly bool) ([]InsertResult, int64, error) {
 	batch, err := c.prepareBatch(jobs)
 	if err != nil || len(batch) == 0 {
-		return nil, err
+		return nil, 0, err
 	}
 	var results []InsertResult
-	err = savepoint(ctx, tx, func() error {
-		var err error
-		results, err = c.insertBatch(ctx, tx, batch)
-		return err
-	})
-	if err != nil {
-		return nil, err
+	var n int64
+	if tx != nil {
+		err = savepoint(ctx, tx, func() error {
+			var e error
+			results, n, e = c.store(ctx, tx, batch, countOnly)
+			return e
+		})
+	} else {
+		results, n, err = c.store(ctx, nil, batch, countOnly)
 	}
-	return results, nil
+	if err != nil {
+		return nil, 0, err
+	}
+	if tx == nil && n > 0 {
+		if countOnly {
+			c.wake()
+		} else {
+			c.inserted(results)
+		}
+	}
+	return results, n, nil
 }
 
 func (c *Client) prepareBatch(jobs []InsertParams) ([]preparedJob, error) {
@@ -85,102 +105,12 @@ func (c *Client) prepareBatch(jobs []InsertParams) ([]preparedJob, error) {
 	return prepared, nil
 }
 
-func (c *Client) ensureQueues(ctx context.Context, tx *sql.Tx, names []string) error {
+func (c *Client) ensureQueues(ctx context.Context, tx insertDB, names []string) error {
 	if len(names) == 0 {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, c.sql(`INSERT INTO @schema@.queues (name)
-        SELECT DISTINCT name FROM jsonb_array_elements_text($1::jsonb) AS t(name)
-        ORDER BY name ON CONFLICT (name) DO NOTHING`), jsonText(names))
+	_, err := tx.ExecContext(ctx, c.sql(`SELECT @schema@.register_queues($1::text[])`), textArray(names))
 	return err
-}
-
-func (c *Client) insertBatch(ctx context.Context, tx *sql.Tx, jobs []preparedJob) ([]InsertResult, error) {
-	names := make([]string, len(jobs))
-	for i, j := range jobs {
-		names[i] = j.opts.Queue
-	}
-	if err := c.ensureQueues(ctx, tx, names); err != nil {
-		return nil, err
-	}
-	var now time.Time
-	if err := tx.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
-		return nil, err
-	}
-
-	results := make([]InsertResult, len(jobs))
-	changed := false
-	for i, j := range jobs {
-		r, err := c.insertOne(ctx, tx, j, now)
-		if err != nil {
-			return nil, fmt.Errorf("queue: insert %d: %w", i, err)
-		}
-		results[i] = r
-		changed = changed || !r.Duplicate
-	}
-	if changed {
-		if err := c.notify(ctx, tx); err != nil {
-			return nil, err
-		}
-	}
-	return results, nil
-}
-
-const holdsKey = `unique_key IS NOT NULL AND state = ANY(unique_states)`
-
-const insertSQL = `INSERT INTO @schema@.jobs AS j
-    (kind, queue, args, metadata, tags, state, priority, max_attempts, timeout_ms,
-     created_at, scheduled_at, unique_key, unique_states, unique_until)
-    VALUES ($1, $2, $3::jsonb, $4::jsonb, ARRAY(SELECT jsonb_array_elements_text($5::jsonb)),
-      $6, $7, $8, NULLIF($9::bigint, 0), $10, $11, $12,
-      ARRAY(SELECT jsonb_array_elements_text($13::jsonb)), $14)
-    ON CONFLICT (kind, unique_key) WHERE ` + holdsKey + ` DO NOTHING
-    RETURNING ` + jobColumns
-
-func (c *Client) insertOne(ctx context.Context, tx *sql.Tx, j preparedJob, now time.Time) (InsertResult, error) {
-	state, at := j.initial(now)
-	o := j.opts
-	var key []byte
-	var until *time.Time
-	states := []State{}
-	if j.identity != nil {
-		var err error
-		key, until, err = j.identity.digest(at)
-		if err != nil {
-			return InsertResult{}, err
-		}
-		states = o.Unique.States
-		if len(states) == 0 {
-			states = append(slices.Clone(activeStates), Completed)
-		}
-	}
-	ms := o.Timeout.Milliseconds()
-	if o.Timeout%time.Millisecond != 0 {
-		ms++
-	}
-	// A concurrent commit may win the index race without being visible to
-	// this INSERT's snapshot. Read again in a fresh statement. If the winner
-	// released its key in the meantime, compete for the index again.
-	for range 5 {
-		row, err := scanJob(tx.QueryRowContext(ctx, c.sql(insertSQL), j.kind, o.Queue, string(j.args),
-			string(o.Metadata), jsonText(o.Tags), string(state), o.Priority, o.MaxAttempts, ms,
-			now, at, key, jsonText(states), until))
-		if err == nil {
-			return InsertResult{Job: row}, nil
-		}
-		if !errors.Is(err, ErrNotFound) || key == nil {
-			return InsertResult{}, err
-		}
-		row, err = scanJob(tx.QueryRowContext(ctx, c.sql(selectJob+
-			` WHERE j.kind=$1 AND j.unique_key=$2 AND `+holdsKey), j.kind, key))
-		if err == nil {
-			return InsertResult{Job: row, Duplicate: true}, nil
-		}
-		if !errors.Is(err, ErrNotFound) {
-			return InsertResult{}, err
-		}
-	}
-	return InsertResult{}, ErrUniqueConflict
 }
 
 func (c *Client) notify(ctx context.Context, tx *sql.Tx) error {
@@ -190,6 +120,8 @@ func (c *Client) notify(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, `SELECT pg_catalog.pg_notify($1, 'wake')`, c.cfg.NotifyChannel)
 	return err
 }
+
+const rollbackOperation = "ROLLBACK TO SAVEPOINT queue_operation"
 
 // A second savepoint of the same name shadows a caller's savepoint until
 // released. A cancelled operation still needs a chance to unwind its writes.
@@ -204,7 +136,7 @@ func savepoint(ctx context.Context, tx *sql.Tx, fn func() error) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err != nil {
-		if _, e := tx.ExecContext(cleanup, "ROLLBACK TO SAVEPOINT queue_operation"); e != nil {
+		if _, e := tx.ExecContext(cleanup, rollbackOperation); e != nil {
 			return errors.Join(err, e)
 		}
 	}

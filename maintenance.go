@@ -35,6 +35,7 @@ func (c *Client) maintain(ctx context.Context, task string) {
 func (c *Client) batch(ctx context.Context, task string, interval time.Duration) (int, error) {
 	var n int
 	var rescued []*JobRow
+	var wake bool
 	err := transact(ctx, c.db, func(tx *sql.Tx) error {
 		var acquired string
 		err := tx.QueryRowContext(ctx, c.sql(leaseTaskSQL), task, c.owner, micros(interval)).Scan(&acquired)
@@ -52,18 +53,28 @@ func (c *Client) batch(ctx context.Context, task string, interval time.Duration)
 				count, e := result.RowsAffected()
 				n, err = int(count), e
 			}
-			if err == nil && n > 0 {
-				err = c.notify(ctx, tx)
-			}
+			wake = n > 0
 		case "rescue":
 			rescued, err = c.rescue(ctx, tx)
 			n = len(rescued)
+			// Refunded claims bypass promotion by the due scan.
+			for _, j := range rescued {
+				if j.State == Available {
+					wake = true
+					break
+				}
+			}
 		case "cleanup":
 			r := c.cfg.Retention
 			err = tx.QueryRowContext(ctx, c.sql(cleanupSQL), micros(r.Completed), micros(r.Cancelled), micros(r.Discarded), batchLimit).Scan(&n)
 		}
 		if err != nil {
 			return err
+		}
+		if wake {
+			if err := c.notify(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if n == batchLimit {
 			_, err = tx.ExecContext(ctx, c.sql(`UPDATE @schema@.maintenance SET lease_until=clock_timestamp() WHERE task=$1 AND owner=$2`), task, c.owner)
@@ -73,7 +84,7 @@ func (c *Client) batch(ctx context.Context, task string, interval time.Duration)
 	if err != nil {
 		return 0, err
 	}
-	if task == "due" && n > 0 {
+	if wake {
 		c.wake()
 	}
 	for _, job := range rescued {
@@ -92,25 +103,30 @@ UPDATE @schema@.jobs AS j SET state='available' FROM due WHERE j.id=due.id`
 // Test the same generation and owner on both writes. A missing or already
 // closed attempt aborts the entire rescue transaction.
 const rescueSQL = `WITH expired AS MATERIALIZED (
-    SELECT id,generation,worker_id FROM @schema@.jobs WHERE state='running'
+    SELECT id,generation,worker_id,COALESCE(pending_generation=generation,false) AS pending
+    FROM @schema@.jobs WHERE state='running'
       AND lease_until<=statement_timestamp()
     ORDER BY lease_until,id LIMIT $1 FOR UPDATE SKIP LOCKED
 ), rescued AS (
     UPDATE @schema@.jobs AS j SET
         state=CASE WHEN cancel_requested_at IS NOT NULL THEN 'cancelled'
+            WHEN e.pending THEN 'available'
             WHEN attempt>=max_attempts THEN 'discarded' ELSE 'retryable' END,
-        finalized_at=CASE WHEN cancel_requested_at IS NOT NULL OR attempt>=max_attempts THEN clock_timestamp() END,
-        scheduled_at=CASE WHEN cancel_requested_at IS NULL AND attempt<max_attempts
+        finalized_at=CASE WHEN cancel_requested_at IS NOT NULL OR (NOT e.pending AND attempt>=max_attempts)
+            THEN clock_timestamp() END,
+        scheduled_at=CASE WHEN NOT e.pending AND cancel_requested_at IS NULL AND attempt<max_attempts
             THEN clock_timestamp() ELSE scheduled_at END,
+        attempt=attempt-CASE WHEN e.pending THEN 1 ELSE 0 END,pending_generation=NULL,
         worker_id=NULL,lease_until=NULL,heartbeat_at=NULL
     FROM expired AS e
     WHERE j.id=e.id AND j.generation=e.generation AND j.worker_id=e.worker_id
       AND j.state='running' AND j.lease_until<=clock_timestamp()
-    RETURNING j.id,j.generation,e.worker_id,j.state
+    RETURNING j.id,j.generation,e.worker_id,j.state,e.pending
 ), logged AS (
     UPDATE @schema@.attempts AS a SET finished_at=clock_timestamp(),
-        outcome=CASE WHEN r.state='cancelled' THEN 'cancelled' ELSE 'expired' END,
-        error_message=CASE WHEN r.state<>'cancelled' THEN 'queue: lease expired' END
+        outcome=CASE WHEN r.pending THEN 'undispatched'
+            WHEN r.state='cancelled' THEN 'cancelled' ELSE 'expired' END,
+        error_message=CASE WHEN NOT r.pending AND r.state<>'cancelled' THEN 'queue: lease expired' END
     FROM rescued AS r WHERE a.job_id=r.id AND a.generation=r.generation
       AND a.worker_id=r.worker_id AND a.finished_at IS NULL
     RETURNING a.job_id
