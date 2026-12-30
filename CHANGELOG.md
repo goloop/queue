@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [1.0.0] - 2026-12-30
 
 ### Added
 
@@ -14,12 +14,9 @@
   and erase retained payloads independently.
 - Inspect jobs, page through filtered results, pause queues, subscribe to
   local events and test workers inline with `queuetest`.
-
-### Fixed
-
-- Retry failed heartbeats and final transactions within a confirmed lease.
-  Preserve returned results during graceful and forced shutdown.
+- Retry failed heartbeats and final writes within a confirmed lease and
+  keep returned results during graceful and forced shutdown.
 - Limit periodic builders with `Config.BuildTimeout` and release overdue
   schedules for other clients.
-- Store bounded panic messages in attempt history and log the value and stack.
-- Publish cancellation events only when the job changes state.
+- Store bounded panic messages in attempt history and log the value and
+  stack.
