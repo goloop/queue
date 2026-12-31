@@ -184,6 +184,29 @@ func open(dsn string, workers *queue.Workers) (*sql.DB, *queue.Client, error) {
 }
 ```
 
+Тут `db` - пакет, який генерує pgc, а `Welcome` - тип завдання з методом
+`Kind()`. Користувач і завдання надіслати вітання зберігаються разом:
+
+```go
+func signUp(ctx context.Context, pool *sql.DB, c *queue.Client, email, name string) error {
+    tx, err := pool.BeginTx(ctx, nil)
+    if err != nil {
+        return err
+    }
+    defer tx.Rollback()
+
+    user, err := db.New(pool).WithTx(tx).CreateUser(ctx, email, name)
+    if err != nil {
+        return err
+    }
+    _, err = c.InsertTx(ctx, tx, Welcome{UserID: user.ID}, nil)
+    if err != nil {
+        return err
+    }
+    return tx.Commit()
+}
+```
+
 - **Один пул.** Згенерований `db.New(pool)` і клієнт черги ділять його.
   У транзакції записуй рядки через `q.WithTx(tx)`, а завдання додавай
   через `c.InsertTx(ctx, tx, ...)`.
@@ -193,6 +216,8 @@ func open(dsn string, workers *queue.Workers) (*sql.DB, *queue.Client, error) {
 - **Дві історії міграцій.** `pgc migrate` відповідає за схему застосунку,
   `queue.Migrate` - за схему черги. Запускай обидві під час розгортання
   й не додавай таблиці черги до міграцій застосунку.
+- **Зупинка.** Виклич `c.Stop` і закрий пул лише після його завершення,
+  бо виконавці зберігають результати через той самий пул.
 - **Запити до завдань.** Запит pgc може читати `queue.jobs` і
   `queue.attempts`. Перед `pgc generate` встанови схему черги в базі
   розробки. Змінюй завдання лише через клієнт.

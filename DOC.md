@@ -68,6 +68,17 @@ A role that relied on implicit ID generation in v1.0.0 may lack that
 grant. To return existing jobs with their error history, producers also
 need `SELECT` on `attempts`.
 
+**Moving from another queue.** Job IDs start at 1. If the application has
+saved IDs from an earlier queue, an old value can match an unrelated new
+job, and `Cancel` or `Retry` would act on it. Clear the saved IDs or, before
+inserting the first job, move the sequence past the largest one:
+
+```sql
+SELECT setval(pg_get_serial_sequence('queue.jobs', 'id'), 5000);
+```
+
+The next job gets 5001. Never move the sequence backwards.
+
 | Relation | Contents |
 | --- | --- |
 | `schema_migrations` | Installed versions, checksums and application times |
@@ -117,6 +128,19 @@ the lease. For jobs that run for minutes or are expensive to repeat, such as
 a paid API call, set `LeaseDuration: 2 * time.Minute` and
 `Heartbeat: 10 * time.Second`. The price is recovery time: after a crash the
 job waits for the longer lease to expire before another worker takes it.
+
+To limit that price to the jobs that need it, let their worker implement
+`WorkerLease`. The method applies to the whole kind, because a claim is made
+before its arguments are decoded. `Register` calls it once:
+
+```go
+func (GenerateWorker) Lease() time.Duration { return 2 * time.Minute }
+```
+
+Zero keeps `LeaseDuration`. The renewal interval becomes `Heartbeat` or a
+third of the lease, whichever is shorter. Other kinds still recover from a
+crash within the client's lease. Every client that runs the kind should
+register the same worker, since the client that claims a job sets its lease.
 
 ## Arguments and defaults
 

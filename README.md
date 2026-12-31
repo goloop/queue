@@ -180,6 +180,29 @@ func open(dsn string, workers *queue.Workers) (*sql.DB, *queue.Client, error) {
 }
 ```
 
+Here `db` is the package pgc generates and `Welcome` is a job type with a
+`Kind()` method. The user and the welcome job are saved together:
+
+```go
+func signUp(ctx context.Context, pool *sql.DB, c *queue.Client, email, name string) error {
+    tx, err := pool.BeginTx(ctx, nil)
+    if err != nil {
+        return err
+    }
+    defer tx.Rollback()
+
+    user, err := db.New(pool).WithTx(tx).CreateUser(ctx, email, name)
+    if err != nil {
+        return err
+    }
+    _, err = c.InsertTx(ctx, tx, Welcome{UserID: user.ID}, nil)
+    if err != nil {
+        return err
+    }
+    return tx.Commit()
+}
+```
+
 - **One pool.** The generated `db.New(pool)` and the queue client share
   it. In a transaction, write the rows with `q.WithTx(tx)` and add the job
   with `c.InsertTx(ctx, tx, ...)`.
@@ -188,6 +211,8 @@ func open(dsn string, workers *queue.Workers) (*sql.DB, *queue.Client, error) {
 - **Two migration histories.** `pgc migrate` owns the application schema.
   `queue.Migrate` owns the queue schema. Run both on deploy and keep the
   queue tables out of the application migrations.
+- **Shutdown.** Call `c.Stop` and close the pool after it returns, because
+  workers save their results through the same pool.
 - **Queries over jobs.** A pgc query may read `queue.jobs` and
   `queue.attempts`. Install the queue schema in the development database
   before running `pgc generate`. Change jobs only through the client.
