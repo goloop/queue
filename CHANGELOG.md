@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.3.0] - 2026-12-31
+
+### Added
+
+- A worker can implement `WorkerLease` to choose the lease for its kind.
+  Long or expensive jobs no longer make every other job wait longer for
+  recovery after a crash. Without it claims work as before.
+
+### Documentation
+
+- Show a generated query and a job in one transaction, and the order in
+  which to stop the client and close the pool.
+- Explain how to keep saved job IDs from another queue apart from new ones.
+
 ## [1.2.0] - 2026-12-31
 
 ### Added
