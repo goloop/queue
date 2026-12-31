@@ -112,6 +112,12 @@ queries, claims, renewals and maintenance. Use a lease of at least 1 ms and
 a heartbeat comfortably shorter than the lease. Long worker deadlines can
 span many lease renewals.
 
+A handler is cancelled when the database stays out of reach for longer than
+the lease. For jobs that run for minutes or are expensive to repeat, such as
+a paid API call, set `LeaseDuration: 2 * time.Minute` and
+`Heartbeat: 10 * time.Second`. The price is recovery time: after a crash the
+job waits for the longer lease to expire before another worker takes it.
+
 ## Arguments and defaults
 
 An argument type implements `Kind() string`. Its zero value and real values
@@ -451,6 +457,8 @@ retries a returned listener and keeps polling throughout.
 The default channel with a notifier is `queue_` plus the first 16 bytes of
 the schema name's SHA-256 digest in hexadecimal. Set `NotifyChannel` to
 use a shared explicit identifier, including on send-only producers.
+A producer needs one of the two as well: without a `Notifier` or a
+`NotifyChannel` it sends no signal, and its jobs wait for the next poll.
 Notification-enabled writes call parameterized `pg_notify` in their
 transaction with constant payload `wake`. A changed insertion batch sends
 one signal. A hand-back or a rescue batch that makes work available also
@@ -522,7 +530,9 @@ func Failures(ctx context.Context, c *queue.Client, visit func(*queue.JobRow)) e
 unless `OrderIDAsc` is selected. Page size defaults to 100 and is limited
 to 1,000. Reuse `Next` as an opaque `After` value with the same schema,
 filters and order. Rows may change between pages. Use `ListTx` with a
-suitable isolation level for a consistent snapshot.
+suitable isolation level for a consistent snapshot. A damaged `After` value
+or one taken from another query returns `ErrInvalidPage`, so an API can
+answer with a client error.
 
 `Subscribe(ctx, kinds...)` observes local insertions, starts, worker
 outcomes, cancellations and rescues. Passing no kinds selects all.

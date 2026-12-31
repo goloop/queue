@@ -129,7 +129,8 @@ type ListOptions struct {
 	States []State
 	// Order selects a stable traversal direction.
 	Order Order
-	// After is the previous page's opaque Next value.
+	// After is the previous page's opaque Next value. A value that is damaged
+	// or belongs to other filters returns ErrInvalidPage.
 	After string
 	// Limit is the requested page size, default 100, maximum 1000.
 	Limit int
@@ -233,15 +234,15 @@ func (c *Client) listSQL(o *ListOptions) (string, []any, error) {
 	}
 	if o.After != "" {
 		if len(o.After) != base64.RawURLEncoding.EncodedLen(24) {
-			return "", nil, errors.New("queue: invalid page token")
+			return "", nil, ErrInvalidPage
 		}
 		b, err := base64.RawURLEncoding.DecodeString(o.After)
 		if err != nil || len(b) != 24 {
-			return "", nil, errors.New("queue: invalid page token")
+			return "", nil, ErrInvalidPage
 		}
 		id := int64(binary.BigEndian.Uint64(b))
 		if c.pageToken(*o, id) != o.After {
-			return "", nil, errors.New("queue: mismatched page token")
+			return "", nil, fmt.Errorf("%w: it belongs to another query", ErrInvalidPage)
 		}
 		args = append(args, id)
 		where = append(where, fmt.Sprintf("j.id %s $%d", op, len(args)))

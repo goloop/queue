@@ -19,6 +19,8 @@ var (
 	ErrLeaseLost = errors.New("queue: lease lost")
 	// ErrUniqueConflict indicates a conflicting reservation during a transition.
 	ErrUniqueConflict = errors.New("queue: unique conflict")
+	// ErrInvalidPage indicates a malformed or foreign ListOptions.After value.
+	ErrInvalidPage = errors.New("queue: invalid page token")
 	// ErrClosed indicates a stopped client.
 	ErrClosed = errors.New("queue: client stopped")
 	// ErrCancelRequested is the worker context cause after operator cancellation.

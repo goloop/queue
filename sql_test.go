@@ -124,8 +124,13 @@ func TestListSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	o.Kinds = []string{"another"}
-	if _, _, err := c.listSQL(&o); err == nil {
-		t.Fatal("accepted mismatched token")
+	if _, _, err := c.listSQL(&o); !errors.Is(err, ErrInvalidPage) {
+		t.Fatalf("mismatched token: %v", err)
+	}
+	for _, token := range []string{"x", strings.Repeat("!", 32)} {
+		if _, _, err := c.listSQL(&ListOptions{After: token}); !errors.Is(err, ErrInvalidPage) {
+			t.Fatalf("malformed token %q: %v", token, err)
+		}
 	}
 	for _, invalid := range []ListOptions{{After: "x"}, {Order: "bogus"}, {Limit: -1}, {Limit: 1001}, {Kinds: []string{""}}, {States: []State{"unknown"}}} {
 		if _, _, err := c.listSQL(&invalid); err == nil {
