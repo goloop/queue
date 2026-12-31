@@ -10,7 +10,14 @@ import (
 
 const batchLimit = 64
 
-const claimSQL = `WITH enabled AS MATERIALIZED (
+// The lease is chosen before the arguments are decoded, so it can depend
+// only on the kind. Without overrides the statement stays unchanged.
+const (
+	claimSQL      = claimHead + `$5::bigint` + claimTail
+	claimKindsSQL = claimHead + `COALESCE(($6::jsonb->>j.kind)::bigint,$5::bigint)` + claimTail
+)
+
+const claimHead = `WITH enabled AS MATERIALIZED (
     SELECT name FROM @schema@.queues WHERE name=$1 AND paused_at IS NULL FOR SHARE
 ), picked AS MATERIALIZED (
     SELECT j.id FROM @schema@.jobs AS j JOIN enabled AS q ON q.name=j.queue
@@ -22,7 +29,9 @@ const claimSQL = `WITH enabled AS MATERIALIZED (
     UPDATE @schema@.jobs AS j SET state='running', attempt=j.attempt+1,
         generation=j.generation+1, pending_generation=j.generation+1,
         worker_id=$4, attempted_at=clock_timestamp(),
-        heartbeat_at=clock_timestamp(), lease_until=clock_timestamp()+$5::bigint * interval '1 microsecond'
+        heartbeat_at=clock_timestamp(), lease_until=clock_timestamp()+` // the lease in microseconds
+
+const claimTail = ` * interval '1 microsecond'
     FROM picked WHERE j.id=picked.id RETURNING j.*
 ), logged AS (
     INSERT INTO @schema@.attempts (job_id,generation,attempt,worker_id,started_at)
@@ -56,8 +65,11 @@ func (c *Client) claim(ctx context.Context, name string, slots int) ([]*jobClaim
 	var jobs []*jobClaim
 	err := transact(ctx, c.db, func(tx *sql.Tx) error {
 		sent := time.Now()
-		rows, err := tx.QueryContext(ctx, c.sql(claimSQL), name, jsonText(c.kinds), min(slots, batchLimit),
-			c.cfg.ClientID, micros(c.cfg.LeaseDuration))
+		q, args := claimSQL, []any{name, jsonText(c.kinds), min(slots, batchLimit), c.cfg.ClientID, micros(c.cfg.LeaseDuration)}
+		if c.leaseArg != "" {
+			q, args = claimKindsSQL, append(args, c.leaseArg)
+		}
+		rows, err := tx.QueryContext(ctx, c.sql(q), args...)
 		if err != nil {
 			return err
 		}
@@ -69,7 +81,7 @@ func (c *Client) claim(ctx context.Context, name string, slots int) ([]*jobClaim
 				return err
 			}
 			cl := &jobClaim{job: job}
-			cl.confirm(sent, *job.LeaseUntil, now, c.cfg.LeaseDuration)
+			cl.confirm(sent, *job.LeaseUntil, now, c.terms(job.Kind).lease)
 			jobs = append(jobs, cl)
 		}
 		return rows.Err()
@@ -208,11 +220,12 @@ func (c *Client) renew(ctx context.Context, cl *jobClaim, beforeWork bool) (bool
 	j := cl.job
 	var requested bool
 	var expiry, heartbeat, now time.Time
+	lease := c.terms(j.Kind).lease
 	sent := time.Now()
 	err := c.db.QueryRowContext(ctx, c.sql(heartbeatSQL), j.ID, j.Generation, j.WorkerID,
-		micros(c.cfg.LeaseDuration)).Scan(&requested, &expiry, &heartbeat, &now)
+		micros(lease)).Scan(&requested, &expiry, &heartbeat, &now)
 	if err == nil {
-		cl.confirm(sent, expiry, now, c.cfg.LeaseDuration)
+		cl.confirm(sent, expiry, now, lease)
 		if beforeWork {
 			j.LeaseUntil, j.HeartbeatAt = &expiry, &heartbeat
 		}
@@ -231,7 +244,8 @@ func renewalDelay(interval, remaining time.Duration) time.Duration {
 
 func (c *Client) keepAlive(ctx context.Context, cancel context.CancelCauseFunc, cl *jobClaim, poke <-chan struct{}) {
 	j := cl.job
-	timer := time.NewTimer(renewalDelay(c.cfg.Heartbeat, time.Until(cl.deadline())))
+	interval := c.terms(j.Kind).heartbeat
+	timer := time.NewTimer(renewalDelay(interval, time.Until(cl.deadline())))
 	defer timer.Stop()
 	var backoff time.Duration
 	for {
@@ -275,6 +289,6 @@ func (c *Client) keepAlive(ctx context.Context, cancel context.CancelCauseFunc, 
 			return
 		}
 		backoff = 0
-		timer.Reset(renewalDelay(c.cfg.Heartbeat, time.Until(cl.deadline())))
+		timer.Reset(renewalDelay(interval, time.Until(cl.deadline())))
 	}
 }

@@ -32,6 +32,13 @@ type WorkerRetry[T Args] interface {
 	NextRetry(*Job[T], error) time.Duration
 }
 
+// WorkerLease optionally selects the claim lifetime for every job of a kind.
+type WorkerLease interface {
+	// Lease returns a duration of at least 1 ms, or zero for the client's
+	// LeaseDuration. Register calls it once.
+	Lease() time.Duration
+}
+
 // RetryPolicy computes a delay after a failure with retry budget remaining.
 type RetryPolicy func(*JobRow, error) time.Duration
 
@@ -39,6 +46,7 @@ type RetryPolicy func(*JobRow, error) time.Duration
 type Workers struct {
 	mu      sync.RWMutex
 	entries map[string]handler
+	leases  map[string]time.Duration
 }
 
 // NewWorkers returns an empty worker registry.
@@ -57,13 +65,13 @@ type execution struct {
 	retry func() time.Duration
 }
 
-func (r *Workers) snapshot() map[string]handler {
+func (r *Workers) snapshot() (map[string]handler, map[string]time.Duration) {
 	if r == nil {
-		return nil
+		return nil, nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return maps.Clone(r.entries)
+	return maps.Clone(r.entries), maps.Clone(r.leases)
 }
 
 // Register adds a worker for the zero-value kind of T. Pointer argument
@@ -76,6 +84,12 @@ func Register[T Args](r *Workers, w Worker[T]) error {
 	if err != nil {
 		return err
 	}
+	var lease time.Duration
+	if worker, ok := w.(WorkerLease); ok {
+		if lease = worker.Lease(); lease != 0 && lease < time.Millisecond {
+			return fmt.Errorf("queue: invalid lease for %s", kind)
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.entries[kind]; exists {
@@ -83,6 +97,12 @@ func Register[T Args](r *Workers, w Worker[T]) error {
 	}
 	if r.entries == nil {
 		r.entries = make(map[string]handler)
+	}
+	if lease != 0 {
+		if r.leases == nil {
+			r.leases = make(map[string]time.Duration)
+		}
+		r.leases[kind] = lease
 	}
 	r.entries[kind] = func(ctx context.Context, row *JobRow, fallback time.Duration, hooks *workHooks) execution {
 		j := &Job[T]{JobRow: row}

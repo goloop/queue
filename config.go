@@ -58,6 +58,7 @@ type Config struct {
 	// BuildTimeout limits each periodic builder. Zero uses LeaseDuration.
 	BuildTimeout time.Duration
 	// LeaseDuration is the lifetime of a claim without renewal, normally 30s.
+	// A worker can choose another one for its kind with WorkerLease.
 	LeaseDuration time.Duration
 	// Heartbeat sets the renewal interval, normally a third of the lease.
 	Heartbeat time.Duration
@@ -87,6 +88,8 @@ type Client struct {
 	handlers map[string]handler
 	kinds    []string
 	queues   []string
+	leases   map[string]claimTerms
+	leaseArg string // JSON microseconds by kind, empty without overrides
 
 	mu     sync.Mutex
 	run    *runtimeState
@@ -103,12 +106,34 @@ func NewClient(db *sql.DB, cfg Config) (*Client, error) {
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
-	c := &Client{db: db, cfg: cfg, owner: rand.Text(), handlers: cfg.Workers.snapshot()}
+	c := &Client{db: db, cfg: cfg, owner: rand.Text()}
+	var leases map[string]time.Duration
+	c.handlers, leases = cfg.Workers.snapshot()
 	c.kinds = slices.Sorted(maps.Keys(c.handlers))
 	if len(c.kinds) > 0 {
 		c.queues = slices.Sorted(maps.Keys(cfg.Queues))
 	}
+	if len(leases) > 0 {
+		c.leases = make(map[string]claimTerms, len(leases))
+		wire := make(map[string]int64, len(leases))
+		for kind, lease := range leases {
+			c.leases[kind] = claimTerms{lease, min(cfg.Heartbeat, lease/3)}
+			wire[kind] = micros(lease)
+		}
+		c.leaseArg = jsonText(wire)
+	}
 	return c, nil
+}
+
+type claimTerms struct{ lease, heartbeat time.Duration }
+
+// A longer lease keeps the client's renewal interval and gains attempts
+// to renew. A shorter one renews proportionally sooner.
+func (c *Client) terms(kind string) claimTerms {
+	if t, ok := c.leases[kind]; ok {
+		return t
+	}
+	return claimTerms{c.cfg.LeaseDuration, c.cfg.Heartbeat}
 }
 
 func (cfg *Config) normalize() error {

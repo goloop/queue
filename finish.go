@@ -39,7 +39,7 @@ func (c *Client) finishWithRetry(ctx context.Context, cl *jobClaim, next transit
 			}
 			// A lost renewal reply can leave the server lease live. Give
 			// the fence one bounded check even after local cancellation.
-			deadline = time.Now().Add(min(time.Second, c.cfg.LeaseDuration))
+			deadline = time.Now().Add(min(time.Second, c.terms(j.Kind).lease))
 		}
 		write, cancel := context.WithDeadline(ctx, deadline)
 		job, kind, err := c.finish(write, j, next)

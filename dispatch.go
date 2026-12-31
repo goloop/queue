@@ -13,17 +13,18 @@ func (c *Client) readyForWork(ctx context.Context, cl *jobClaim) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	if time.Until(cl.deadline()) > c.cfg.Heartbeat {
+	terms := c.terms(cl.job.Kind)
+	if time.Until(cl.deadline()) > terms.heartbeat {
 		return true
 	}
-	check, cancel := context.WithTimeout(ctx, c.cfg.LeaseDuration)
+	check, cancel := context.WithTimeout(ctx, terms.lease)
 	defer cancel()
 	requested, err := c.renew(check, cl, true)
 	if err != nil {
 		c.logDispatchError(ctx, cl.job, err)
 		return false
 	}
-	return !requested && ctx.Err() == nil && time.Until(cl.deadline()) > c.cfg.Heartbeat
+	return !requested && ctx.Err() == nil && time.Until(cl.deadline()) > terms.heartbeat
 }
 
 // Without a durable distinction between a claim and permission to start,
@@ -42,10 +43,11 @@ func (c *Client) authorizeWork(ctx context.Context, cl *jobClaim, handBack func(
 		return false
 	}
 	j := cl.job
+	margin := c.terms(j.Kind).heartbeat
 	// Authorization can commit while the reply is still in flight. Leave
 	// one interval for hand-back and start it independently of the reply.
 	// Only the caller that disarms this callback may enter Work.
-	check, cancel := context.WithDeadline(ctx, cl.deadline().Add(-c.cfg.Heartbeat))
+	check, cancel := context.WithDeadline(ctx, cl.deadline().Add(-margin))
 	defer cancel()
 	disarm := context.AfterFunc(check, handBack)
 	res, err := c.db.ExecContext(check, c.sql(authorizeSQL), j.ID, j.Generation, j.WorkerID)
@@ -55,7 +57,7 @@ func (c *Client) authorizeWork(ctx context.Context, cl *jobClaim, handBack func(
 	if err != nil {
 		c.logDispatchError(check, j, err)
 	}
-	return disarm() && err == nil && check.Err() == nil && time.Until(cl.deadline()) > c.cfg.Heartbeat
+	return disarm() && err == nil && check.Err() == nil && time.Until(cl.deadline()) > margin
 }
 
 func (c *Client) logDispatchError(ctx context.Context, j *JobRow, err error) {
@@ -76,7 +78,7 @@ const handBackSQL = `UPDATE @schema@.jobs SET
 WHERE ` + currentClaim + ` RETURNING state`
 
 func (c *Client) handBack(ctx context.Context, j *JobRow) {
-	write, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(time.Second, c.cfg.LeaseDuration))
+	write, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(time.Second, c.terms(j.Kind).lease))
 	defer cancel()
 	var state State
 	var cancelledJob *JobRow
