@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.0] - 2026-12-31
+
+### Added
+
+- `ErrInvalidPage` identifies a malformed `ListOptions.After` value or one
+  taken from another query. The error texts keep their prefix.
+
+### Documentation
+
+- Explain the lease settings for long or expensive jobs and what a
+  producer needs to send wake-ups.
+
 ## [1.1.0] - 2026-12-31
 
 ### Added
